@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0B1A2E">
+<title>P3 Blue Survivor</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #050b14;
+    touch-action: none;
+    user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas { image-rendering: pixelated; display: block; touch-action: none; }
+  #rotate-hint {
+    display: none; position: fixed; inset: 0;
+    background: #050b14; color: #4FC3DD;
+    font-family: monospace; font-size: 20px;
+    align-items: center; justify-content: center;
+    flex-direction: column; z-index: 100; text-align: center; padding: 20px;
+  }
+  @media (orientation: portrait) and (max-width: 900px) {
+    #rotate-hint { display: flex; }
+    canvas { display: none; }
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="540"></canvas>
+<div id="rotate-hint">
+  <div>请旋转手机至横屏</div>
+  <div style="font-size:14px;margin-top:12px;color:#2A5A7A">Landscape required</div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  const W = 960, H = 540;
+
+  const C = {
+    bg:'#0B1A2E', bg2:'#10233F', dark:'#07111F', grey:'#1C2430',
+    line:'#2A5A7A', cyan:'#4FC3DD', cyan2:'#A8E6F0', white:'#D8F4FA'
+  };
+
+  let state = 'start';
+  let player, enemies, projectiles, gems, effects;
+  let spawnTimer = 0, gameTime = 0, kills = 0;
+  let currentUpgrades = [], cardRects = [];
+  let lastTs = 0;
+  const keys = {};
+
+  let touchJoystick = { active:false, id:null, startX:0, startY:0, curX:0, curY:0 };
+
+  const pauseRect   = { x: W - 76, y: 16, w: 60, h: 60 };
+  const restartRect = { x: W/2 - 110, y: H/2 + 90, w: 220, h: 60 };
+  const JOY_R = 60;
+
+  const clamp = (v,a,b) => Math.max(a, Math.min(b, v));
+  const rand = (a,b) => a + Math.random() * (b - a);
+  const hash2 = (x,y) => { const n = Math.sin(x*127.1 + y*311.7) * 43758.5453; return n - Math.floor(n); };
+  const formatTime = t => String(Math.floor(t/60)).padStart(2,'0') + ':' + String(Math.floor(t%60)).padStart(2,'0');
+  const isPointInRect = (px,py,r) => px >= r.x && px <= r.x+r.w && py >= r.y && py <= r.y+r.h;
+
+  const UPGRADES = [
+    { name:'伤害 +20%',   desc:'刀光更利',     apply:()=>{ player.damage *= 1.2; } },
+    { name:'攻速 +15%',   desc:'攻击间隔缩短', apply:()=>{ player.attackRate *= 0.85; } },
+    { name:'移速 +10%',   desc:'更快走位',     apply:()=>{ player.speed *= 1.1; } },
+    { name:'最大生命 +20',desc:'并回复 20',    apply:()=>{ player.maxHp += 20; player.hp = Math.min(player.maxHp, player.hp+20); } },
+    { name:'拾取范围 +25%',desc:'经验更近',    apply:()=>{ player.pickup *= 1.25; } },
+    { name:'刀光 +1',     desc:'多一道刀光',   apply:()=>{ player.projectiles += 1; } },
+    { name:'攻击范围 +20%',desc:'更远索敌',    apply:()=>{ player.range *= 1.2; } },
+    { name:'急救包',      desc:'回复 40 生命', apply:()=>{ player.hp = Math.min(player.maxHp, player.hp+40); } }
+  ];
+
+  function rollUpgrades(n) {
+    const pool = UPGRADES.slice(), out = [];
+    while (out.length < n && pool.length) {
+      out.push(pool.splice(Math.floor(Math.random()*pool.length), 1)[0]);
+    }
+    return out;
+  }
+
+  function reset() {
+    player = {
+      x:0, y:0, r:12, speed:160,
+      hp:100, maxHp:100, xp:0, xpNext:10, level:1,
+      attackCd:0.3, attackRate:0.55, damage:12,
+      projectileSpeed:430, range:280, projectiles:1,
+      pickup:80, invuln:0, dirX:1, dirY:0
+    };
+    enemies = []; projectiles = []; gems = []; effects = [];
+    spawnTimer = 0.4; gameTime = 0; kills = 0;
+    currentUpgrades = []; cardRects = [];
+    touchJoystick = { active:false, id:null, startX:0, startY:0, curX:0, curY:0 };
+  }
+  const startGame = () => { reset(); state = 'playing'; };
+  const restart   = () => { reset(); state = 'playing'; };
+
+  function maybeLevelUp() {
+    if (state !== 'playing') return;
+    if (player.xp >= player.xpNext) {
+      player.xp -= player.xpNext;
+      player.level++;
+      player.xpNext = Math.floor(player.xpNext * 1.28 + 6);
+      currentUpgrades = rollUpgrades(3);
+      state = 'levelup';
+      effects.push({ type:'level', x:player.x, y:player.y, life:0.45, maxLife:0.45, radius:30, grow:40 });
+    }
+  }
+
+  function chooseUpgrade(i) {
+    if (state !== 'levelup') return;
+    const u = currentUpgrades[i]; if (!u) return;
+    u.apply(); state = 'playing'; maybeLevelUp();
+  }
+
+  function hurtPlayer(dmg) {
+    if (player.invuln > 0 || state !== 'playing') return;
+    player.hp -= dmg; player.invuln = 0.75;
+    effects.push({ type:'shock', x:player.x, y:player.y, life:0.3, max
